@@ -1,5 +1,4 @@
 // by wuwbobo2021 <https://github.com/wuwbobo2021>, <wuwbobo@outlook.com>
-// If you have found bugs in this program, please pull an issue, or contact me.
 // Licensed under LGPL version 2.1.
 
 #ifndef SIMPLE_CAIRO_PLOT_RECORDER_H
@@ -15,19 +14,25 @@
 #include <gtkmm/scrollbar.h>
 #include <gtkmm/label.h>
 
-#include <simple-cairo-plot/plotarea.h>
+#include <simple-cairo-plot/plottingarea.h>
 
 namespace SimpleCairoPlot
 {
-class Recorder; class VariablePtr;
-using RecordView = Recorder;
-using VariableAccessPtr = VariablePtr; //previous name
 
 using VariableAccessFuncPtr = float (*)(void*);
 
 // used by the recorder to access current values of variables
-class VariablePtr
+class VariableAccessPtr
 {
+	bool is_func_ptr = false;
+	
+	// used if it's a data pointer
+	const float* addr_data = NULL;
+	
+	// used if it's a function pointer
+	VariableAccessFuncPtr addr_func = NULL;
+	void* addr_obj = NULL;
+
 public:
 	std::string unit_name = "", name_csv = "";
 	Glib::ustring name_friendly = "";
@@ -36,22 +41,12 @@ public:
 	
 	Gdk::RGBA color_plot;
 	
-	VariablePtr();
-	VariablePtr(const volatile float* pd);
-	VariablePtr(void* pobj, VariableAccessFuncPtr pfunc);
-	void set(const volatile float* pd);
+	VariableAccessPtr();
+	VariableAccessPtr(const float* pd);
+	VariableAccessPtr(void* pobj, VariableAccessFuncPtr pfunc);
+	void set(const float* pd);
 	void set(void* pobj, VariableAccessFuncPtr pfunc);
 	float read() const;
-	
-private:
-	bool is_func_ptr = false;
-	
-	// used if it's a data pointer
-	const volatile float* addr_data = NULL;
-	
-	// used if it's a function pointer
-	VariableAccessFuncPtr addr_func = NULL;
-	void* addr_obj = NULL;
 };
 
 // this function is regenerated at different address for each class at compile time,
@@ -65,31 +60,31 @@ float MemberFuncCall(void* pobj)
 
 // use this function to create the pointer for a member function.
 template <typename T, float (T::*F)()>
-inline VariablePtr MemberFuncPtr(T* pobj)
+inline VariableAccessPtr MemberFuncPtr(T* pobj)
 {
-	return VariablePtr(static_cast<void*>(pobj), &MemberFuncCall<T, F>);
+	return VariableAccessPtr(static_cast<void*>(pobj), &MemberFuncCall<T, F>);
 }
 
-inline VariablePtr::VariablePtr() {}
+inline VariableAccessPtr::VariableAccessPtr() {}
 
-inline VariablePtr::VariablePtr(const volatile float* pd)
+inline VariableAccessPtr::VariableAccessPtr(const float* pd)
 {
 	this->set(pd);
 }
 
-inline VariablePtr::VariablePtr(void* pobj, VariableAccessFuncPtr pfunc)
+inline VariableAccessPtr::VariableAccessPtr(void* pobj, VariableAccessFuncPtr pfunc)
 {
 	this->set(pobj, pfunc);
 }
 
-inline void VariablePtr::set(const volatile float* pd)
+inline void VariableAccessPtr::set(const float* pd)
 {
 	this->addr_data = pd;
 	this->read(); //produce segment fault earlier if the pointer is null
 	this->color_plot.set_rgba(1.0, 0.0, 0.0); //red
 }
 
-inline void VariablePtr::set(void* pobj, VariableAccessFuncPtr pfunc)
+inline void VariableAccessPtr::set(void* pobj, VariableAccessFuncPtr pfunc)
 {
 	this->is_func_ptr = true;
 	this->addr_obj = pobj; this->addr_func = pfunc;
@@ -97,7 +92,7 @@ inline void VariablePtr::set(void* pobj, VariableAccessFuncPtr pfunc)
 	this->color_plot.set_rgba(1.0, 0.0, 0.0);
 }
 
-inline float VariablePtr::read() const
+inline float VariableAccessPtr::read() const
 {
 	if (this->is_func_ptr)
 		return this->addr_func(this->addr_obj);
@@ -109,17 +104,63 @@ extern const std::string Empty_Comment;
 
 class Recorder: public Gtk::Box
 {
+	unsigned int var_cnt = 0;
+	
+	VariableAccessPtr* ptrs = NULL;
+	CircularBuffer* bufs = NULL;
+	PlottingArea* areas = NULL; Gtk::EventBox* eventboxes = NULL;
+	
+	Gtk::Box scrollbox; Gtk::Scrollbar scrollbar; Gtk::Label space_left_of_scroll;
+	Gtk::Box box_var_names; Gtk::Label* var_labels; Gtk::Label label_cursor_x, label_axis_x_unit;
+	Glib::Dispatcher dispatcher_refresh_indicators; volatile bool flag_refresh_scroll = false;
+	
+	std::thread* thread_record = NULL,
+	           * thread_refresh = NULL;
+	volatile bool flag_recording = false;
+	bool flag_spike_check = false; //determined by buf_size > Plot_Data_Amount_Limit_Min
+	bool option_stop_on_full = false;
+	float interval = 10; unsigned int redraw_interval = 20; //in milliseconds
+	std::chrono::system_clock::time_point tp_start;
+	
+	bool option_extend_index_range = false;
+	volatile bool flag_goto_end = false, flag_extend = false;
+	
+	volatile bool flag_full = false;
+	sigc::signal<void()> sig_full;
+	Glib::Dispatcher dispatcher_sig_full;
+	
+	float axis_x_unit = 0; bool flag_axis_x_unique_unit = false;
+	std::string axis_x_unit_name = "";
+	
+	volatile bool flag_cursor = false; volatile float cursor_x = 0;
+	std::ostringstream oss; //used to show x,y values at the cursor's location
+	
+	void record_loop();
+	void refresh_loop();
+	
+	void on_scroll();
+	bool on_button_press(GdkEventButton* event);
+	bool on_motion_notify(GdkEventMotion* motion_event);
+	bool on_leave_notify(GdkEventCrossing* crossing_event);
+	
+	void refresh_indicators();
+	void refresh_areas(bool forced_check_range_y = false, bool forced_adapt = false);
+	bool auto_set_scroll_mode();
+	bool auto_set_scroll_mode(Glib::RefPtr<Gtk::Adjustment> adj);
+	
+	void refresh_var_labels();
+	
 public:
 	// note: some inline functions are NOT safe before initialization
-	Recorder(); void init(std::vector<VariablePtr>& ptrs, unsigned int buf_size);
-	Recorder(std::vector<VariablePtr>& ptrs, unsigned int buf_size);
+	Recorder(); void init(std::vector<VariableAccessPtr>& ptrs, unsigned int buf_size);
+	Recorder(std::vector<VariableAccessPtr>& ptrs, unsigned int buf_size);
 	virtual ~Recorder();
 	
 	bool is_recording() const;
 	float data_interval() const;
 	unsigned int var_count() const;
-	unsigned int data_count() const; IndexRange data_range() const;
-	unsigned int data_count_max() const; IndexRange data_range_max() const;
+	unsigned int data_count() const; AxisRange data_range() const;
+	unsigned int data_count_max() const; AxisRange data_range_max() const;
 	
 	float t_data(unsigned int i) const; //the unit is determined by set_index_unit() (default: s)
 	float t_first_data() const;
@@ -133,8 +174,8 @@ public:
 	// into the buffers, and call set_axis_x_range() at last to show them.
 	CircularBuffer& buffer(unsigned int index) const;
 	
-	IndexRange axis_x_range() const; //index range in the buffers
-	ValueRange axis_y_range(unsigned int index) const;
+	AxisRange axis_x_range() const; //index range in the buffers
+	AxisRange axis_y_range(unsigned int index) const;
 	
 	bool start(); //clears the buffers
 	void stop();
@@ -145,17 +186,17 @@ public:
 	bool open_csv(const std::string& file_path); //note: comments will not be loaded
 	bool save_csv(const std::string& file_path, const std::string& str_comment = Empty_Comment); //note: comment is unstandard
 	
-	void refresh_view(); //call this function if new data has been loaded into the buffers manually
+	void refresh_view(); //call this function if data has been loaded into the buffers manually
 	
 	bool set_interval(float new_interval); //interval of reading current values (ms). it sets index unit (multipier) to interval (s)
 	bool set_redraw_interval(unsigned int new_redraw_interval); //set manually if a slower redraw rate is required to reduce CPU usage
 	
 	bool set_index_unit(float unit); //note: set to interval in ms, s (default), min or h. index values are multiplied by the unit
 	
-	bool set_axis_x_range(IndexRange range); //range.width() + 1 is the amount of data shows in each area
-	bool set_axis_x_range(unsigned int range_width = 0); //equal to IndexRange(0, range_width) except in goto-end mode
-	bool set_axis_x_range(unsigned int min, unsigned int max); //equal to IndexRange(min, max)
-	bool set_axis_y_range(unsigned int index, ValueRange range); //useless when option_auto_set_range_y is set
+	bool set_axis_x_range(AxisRange range); //range.width() + 1 is the amount of data shows in each area
+	bool set_axis_x_range(unsigned int range_width = 0); //equal to AxisRange(0, range_width) except in goto-end mode
+	bool set_axis_x_range(unsigned int min, unsigned int max); //equal to AxisRange(min, max)
+	bool set_axis_y_range(unsigned int index, AxisRange range); //useless when option_auto_set_range_y is set
 	bool set_axis_y_range_length_min(unsigned int index, float length_min); //minimum range length of y-axis range in auto-set mode
 	
 	bool set_axis_divider(unsigned int x_div, unsigned int y_div); //how many segments the axis should be divided into
@@ -174,56 +215,9 @@ public:
 	void set_option_show_average_line(unsigned int index, bool set); //this requires extra calculation, though it was optimized
 	
 	void set_option_anti_alias(bool set); //font of x-axis, y-axis values are not influenced. default: false
-	
-private:
-	unsigned int var_cnt = 0;
-	
-	VariablePtr* ptrs = NULL;
-	CircularBuffer* bufs = NULL;
-	PlotArea* areas = NULL; Gtk::EventBox* eventboxes = NULL; //DrawingArea can't handle button events anyway
-	
-	Gtk::Box scrollbox; Gtk::Scrollbar scrollbar; Gtk::Label space_left_of_scroll;
-	Gtk::Box box_var_names; Gtk::Label* var_labels; Gtk::Label label_cursor_x, label_axis_x_unit;
-	Glib::Dispatcher dispatcher_refresh_indicators; volatile bool flag_refresh_scroll = false;
-	
-	std::thread* thread_record = NULL,
-	           * thread_refresh = NULL;
-	volatile bool flag_recording = false;
-	bool flag_spike_check = false; //determined by buf_size > Plot_Data_Amount_Limit_Min
-	bool option_stop_on_full = false;
-	float interval = 10; unsigned int redraw_interval = 40; //in milliseconds
-	std::chrono::system_clock::time_point tp_start;
-	
-	bool option_extend_index_range = false;
-	volatile bool flag_goto_end = false, flag_extend = false;
-	
-	volatile bool flag_full = false;
-	sigc::signal<void()> sig_full;
-	Glib::Dispatcher dispatcher_sig_full;
-	
-	volatile bool flag_sync_buf_plot = false;
-	
-	float axis_x_unit = 0; bool flag_axis_x_unique_unit = false;
-	std::string axis_x_unit_name = "";
-	
-	volatile bool flag_cursor = false; volatile float cursor_x = 0;
-	std::ostringstream oss; //used to show x,y values at the cursor's location
-	
-	void record_loop();
-	void refresh_loop();
-	
-	void on_scroll();
-	bool on_mouse_click(GdkEventButton* event);
-	bool on_motion_notify(GdkEventMotion* motion_event);
-	bool on_leave_notify(GdkEventCrossing* crossing_event);
-	
-	void refresh_indicators();
-	void refresh_areas(bool forced_check_range_y = false, bool forced_adapt = false);
-	bool auto_set_scroll_mode();
-	bool auto_set_scroll_mode(Glib::RefPtr<Gtk::Adjustment> adj);
-	
-	void refresh_var_labels();
 };
+
+using RecordView = Recorder;
 
 inline bool Recorder::is_recording() const
 {
@@ -245,7 +239,7 @@ inline unsigned int Recorder::data_count() const
 	return this->bufs[0].count();
 }
 
-inline IndexRange Recorder::data_range() const
+inline AxisRange Recorder::data_range() const
 {
 	return this->bufs[0].range();
 }
@@ -255,7 +249,7 @@ inline unsigned int Recorder::data_count_max() const
 	return this->bufs[0].size();
 }
 
-inline IndexRange Recorder::data_range_max() const
+inline AxisRange Recorder::data_range_max() const
 {
 	return this->bufs[0].range_max();
 }
@@ -282,11 +276,9 @@ inline std::chrono::system_clock::time_point Recorder::time_start() const
 
 inline std::chrono::system_clock::time_point Recorder::time_data(unsigned int i) const
 {
-	unsigned long int i_abs = this->bufs[0].count_overwritten() + i;
-	unsigned long int t_s = ((double)i_abs * this->interval) / 1000.0;
-	double i_rem = i_abs - 1000.0 * (double)t_s / this->interval;
-	unsigned long int t_us = i_rem * this->interval * 1000.0;
-	return this->tp_start + std::chrono::seconds(t_s) + std::chrono::microseconds(t_us);
+	return this->tp_start + std::chrono::microseconds(
+		(long int)((this->bufs[0].count_overwritten() + i) * 1000.0 * this->interval)
+	);
 }
 
 inline std::chrono::system_clock::time_point Recorder::time_first_data() const
@@ -304,14 +296,14 @@ inline CircularBuffer& Recorder::buffer(unsigned int index) const
 	return this->bufs[index];
 }
 
-inline IndexRange Recorder::axis_x_range() const
+inline AxisRange Recorder::axis_x_range() const
 {
 	return this->areas[0].get_range_x();
 }
 
-inline ValueRange Recorder::axis_y_range(unsigned int index) const
+inline AxisRange Recorder::axis_y_range(unsigned int index) const
 {
-	if (index > this->var_cnt - 1) return ValueRange(0, 0);
+	if (index > this->var_cnt - 1) return AxisRange(0, 0);
 	return this->areas[index].get_range_y();
 }
 
@@ -322,7 +314,7 @@ inline void Recorder::refresh_view()
 
 inline bool Recorder::set_axis_x_range(unsigned int range_width)
 {
-	IndexRange range(0, range_width);
+	AxisRange range(0, range_width);
 	if (this->flag_goto_end && range_width < this->data_range().max())
 		range.max_move_to(this->data_range().max());
 	return this->set_axis_x_range(range);
@@ -330,11 +322,10 @@ inline bool Recorder::set_axis_x_range(unsigned int range_width)
 
 inline bool Recorder::set_axis_x_range(unsigned int min, unsigned int max)
 {
-	return this->set_axis_x_range(IndexRange(min, max));
+	return this->set_axis_x_range(AxisRange(min, max));
 }
 
-/*------------------------------ private functions ------------------------------*/
-
+// private
 inline bool Recorder::auto_set_scroll_mode()
 {
 	return this->auto_set_scroll_mode(this->scrollbar.get_adjustment());
@@ -343,8 +334,7 @@ inline bool Recorder::auto_set_scroll_mode()
 inline void Recorder::refresh_areas(bool forced_check_range_y, bool forced_adapt)
 {
 	for (unsigned int i = 0; i < this->var_cnt; i++)
-		this->areas[i].refresh(forced_check_range_y, forced_adapt, this->flag_sync_buf_plot);
-	this->flag_sync_buf_plot = false;
+		this->areas[i].refresh(forced_check_range_y, forced_adapt);
 }
 
 }

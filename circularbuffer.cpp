@@ -1,5 +1,4 @@
 // by wuwbobo2021 <https://github.com/wuwbobo2021>, <wuwbobo@outlook.com>
-// If you have found bugs in this program, please pull an issue, or contact me.
 // Licensed under LGPL version 2.1.
 
 #include <simple-cairo-plot/circularbuffer.h>
@@ -63,13 +62,18 @@ void CircularBuffer::copy_from(const CircularBuffer& from)
 	unsigned int cnt_cpy = from.cnt; //actual amount of data to be copied
 	if (cnt_cpy > this->bufsize)
 		cnt_cpy = this->bufsize;
-	IndexRange range_cpy(from.count() - cnt_cpy, from.count() - 1);
 	
-	BufRangeMap map = from.map_from(range_cpy);
-	memcpy(this->buf, from.buf + map.former.min(), map.former.count()*sizeof(float));
-	if (map.latter)
-		memcpy(this->buf + map.former.count(), from.buf + map.latter.min(),
-		       map.latter.count()*sizeof(float));
+	const float* pf1, * pf2 = NULL; //copy from two segments in from.buf
+	unsigned int cnt_f1, cnt_f2;
+	pf1 = from.item_addr(from.cnt - cnt_cpy);
+	if (pf1 + cnt_cpy - 1 > from.bufend) {
+		cnt_f1 = from.bufend - pf1 + 1;
+		pf2 = from.buf; cnt_f2 = cnt_cpy - cnt_f1;
+	} else
+		cnt_f1 = cnt_cpy;
+	
+	memcpy(this->buf, pf1, cnt_f1*sizeof(float));
+	if (pf2) memcpy(this->buf + cnt_f1, pf2, cnt_f2*sizeof(float));
 	
 	this->cnt = cnt_cpy;
 	this->end = this->ptr_inc(this->buf, cnt_cpy);
@@ -161,11 +165,15 @@ void CircularBuffer::load(const float* data, unsigned int cnt, bool spike_check)
 			this->push(*pf, true, false);
 		this->cnt_overwrite += cnt - cnt_load;
 	} else {
-		BufRangeMap map = this->map_from(IndexRange(0, cnt_load - 1));
-		memcpy(this->buf + map.former.min(), pf, map.former.count()*sizeof(float));
-		if (map.latter)
-			memcpy(this->buf + map.latter.min(), pf + map.former.count(),
-			       map.latter.count()*sizeof(float));
+		float* p1 = this->end, * p2 = NULL; //two segments of the current buffer
+		unsigned int cnt1, cnt2;
+		if (p1 + cnt_load - 1 > this->bufend) {
+			cnt1 = this->bufend - p1 + 1;
+			p2 = this->buf; cnt2 = cnt_load - cnt1;
+		} else
+			cnt1 = cnt_load;
+		memcpy(p1, pf, cnt1*sizeof(float));
+		if (p2) memcpy(p2, pf + cnt1, cnt2*sizeof(float));
 		
 		unsigned long int tmp_cnt = this->cnt + cnt;
 		if (tmp_cnt > this->bufsize) {
@@ -178,7 +186,7 @@ void CircularBuffer::load(const float* data, unsigned int cnt, bool spike_check)
 	this->unlock();
 }
 
-unsigned int CircularBuffer::get_spikes(IndexRange range, unsigned int* buf_out)
+unsigned int CircularBuffer::get_spikes(Range range, unsigned int* buf_out)
 {
 	if (this->buf_spike_cnt == 0) return 0;
 	
@@ -200,7 +208,7 @@ unsigned int CircularBuffer::get_spikes(IndexRange range, unsigned int* buf_out)
 	return cnt_sp;
 }
 
-unsigned int CircularBuffer::get_spikes(IndexRange range, unsigned long int* buf_out)
+unsigned int CircularBuffer::get_spikes(Range range, unsigned long int* buf_out)
 {
 	if (this->buf_spike_cnt == 0) return 0;
 	
@@ -221,22 +229,18 @@ unsigned int CircularBuffer::get_spikes(IndexRange range, unsigned long int* buf
 	return cnt_sp;
 }
 
-ValueRange CircularBuffer::get_value_range(IndexRange range, unsigned int chk_step)
+Range CircularBuffer::get_value_range(Range range, unsigned int chk_step)
 {
 	using std::numeric_limits;
 	
-	if (this->cnt == 0) return ValueRange(0, 0);
+	if (this->cnt == 0) return Range(0, 0);
 	
 	// indexes used during the calculation are "absolute"
 	range = this->range().cut_range(range);
 	range = this->range_to_abs(range);
 	if (chk_step == 0 || chk_step >= this->cnt / 2) chk_step = 1;
 	
-	MinMaxScanInfo last;
-	this->lock_info.lock();
-	last = this->last_min_max_scan;
-	this->lock_info.unlock();
-	
+	MinMaxScanInfo last = this->last_min_max_scan;
 	if (last.range_i_min_max_scan.contain(range) && range.contain(last.range_i_min_max))
 		return last.range_min_max;
 	
@@ -281,14 +285,17 @@ ValueRange CircularBuffer::get_value_range(IndexRange range, unsigned int chk_st
 	last.range_i_min_max.set(imin, imax);
 	last.range_min_max.set(min, max);
 	
-	this->lock_info.lock();
 	this->last_min_max_scan = last;
-	this->lock_info.unlock();
-	
 	return last.range_min_max;
 }
 
-float CircularBuffer::get_average(IndexRange range, unsigned int chk_step)
+inline unsigned int div_ceil(unsigned int dividend, unsigned int divisor)
+{
+	unsigned int quo = dividend / divisor, rem = dividend % divisor;
+	if (rem > 0) quo++; return quo;
+}
+
+float CircularBuffer::get_average(Range range, unsigned int chk_step)
 {
 	if (this->cnt == 0) return 0;
 	
@@ -296,13 +303,9 @@ float CircularBuffer::get_average(IndexRange range, unsigned int chk_step)
 	range = this->range().cut_range(range);
 	range = this->range_to_abs(range);
 	
-	if (range == this->last_av_calc.range_i_av_val)
-		return this->last_av_calc.av_val;
-	
-	AvCalcInfo last;
-	this->lock_info.lock();
-	last = this->last_av_calc;
-	this->lock_info.unlock();
+	AvCalcInfo last = this->last_av_calc;
+	if (range == last.range_i_av_val)
+		return last.av_val;
 	
 	this->lock();
 	
@@ -326,7 +329,7 @@ float CircularBuffer::get_average(IndexRange range, unsigned int chk_step)
 			il_sub = last.range_i_av_val.min(); ir_sub = range.min() - 1;
 			cnt_operate += ir_sub - il_sub + 1;
 		}
-		flag_optimize = (cnt_operate < range.count());
+		flag_optimize = (cnt_operate < range.length());
 	}
 	
 	if (! flag_optimize) {
@@ -339,19 +342,19 @@ float CircularBuffer::get_average(IndexRange range, unsigned int chk_step)
 	}
 	
 	if (flag_optimize) {
-		cnt = last.range_i_av_val.count_by_step(chk_step);
+		cnt = div_ceil(last.range_i_av_val.length() + 1, chk_step);
 		sum = cnt * last.av_val;
 	}
 	
 	float* p_add, * p_sub, * p_add_end, * p_sub_end;
 	if (flag_add) {
-		unsigned int add_cnt = IndexRange(il_add, ir_add).count_by_step(chk_step);
+		unsigned int add_cnt = div_ceil(ir_add - il_add + 1, chk_step);
 		p_add = this->item_addr(this->index_to_rel(il_add));
 		p_add_end = this->ptr_inc(p_add, (add_cnt - 1)*chk_step);
 		cnt += add_cnt;
 	}
 	if (flag_subtract) {
-		unsigned int sub_cnt = IndexRange(il_sub, ir_sub).count_by_step(chk_step);
+		unsigned int sub_cnt = div_ceil(ir_sub - il_sub + 1, chk_step);
 		p_sub = this->item_addr(this->index_to_rel(il_sub));
 		p_sub_end = this->ptr_inc(p_sub, (sub_cnt - 1)*chk_step);
 		cnt -= sub_cnt;
@@ -373,10 +376,7 @@ float CircularBuffer::get_average(IndexRange range, unsigned int chk_step)
 	last.av_val = sum / cnt;
 	last.range_i_av_val = range;
 	
-	this->lock_info.lock();
 	this->last_av_calc = last;
-	this->lock_info.unlock();
-	
 	return last.av_val;
 }
 
